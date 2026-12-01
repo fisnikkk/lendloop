@@ -1,0 +1,29 @@
+# n8n for LendLoop. Start with:  docker compose up -d   (from this folder)
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:2.49.9
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    env_file: .env
+    environment:
+      # The workflows read their secrets from the environment and sign requests
+      # with Node's crypto module, so both must be allowed in Code nodes.
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - NODE_FUNCTION_ALLOW_BUILTIN=crypto
+      # Decides when "every day at 09:00" is.
+      - GENERIC_TIMEZONE=Europe/Belgrade
+      - TZ=Europe/Belgrade
+      # Keep failed runs for a week so they can be inspected, then delete them.
+      - EXECUTIONS_DATA_PRUNE=true
+      - EXECUTIONS_DATA_MAX_AGE=168
+      - N8N_DIAGNOSTICS_ENABLED=false
+    extra_hosts:
+      # Lets the container reach a Convex backend running on this machine (Linux needs this line).
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./workflows:/workflows:ro
+
+volumes:
+  n8n_data:

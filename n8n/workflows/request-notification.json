@@ -1,0 +1,533 @@
+{
+  "id": "lendloopNotify0001",
+  "name": "LendLoop - Request notification",
+  "description": null,
+  "active": false,
+  "isArchived": false,
+  "nodes": [
+    {
+      "id": "node-04",
+      "name": "Loan event webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "lendloop-loan-event",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop/loan-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "node-05",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\n// Convex signs every loan event: HMAC-SHA256 over \"timestamp.loan-event.body\".\n// Nothing below this node runs unless the signature and timestamp check out.\nconst MAX_SKEW_SECONDS = 300;\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst timestamp = String(headers['x-lendloop-timestamp'] || '');\nconst signature = String(headers['x-lendloop-signature'] || '').toLowerCase();\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET;\n\nlet reason = null;\nif (!secret) {\n  reason = 'LENDLOOP_WEBHOOK_SECRET is not set in n8n';\n} else if (!/^\\d{1,12}$/.test(timestamp) || !/^[0-9a-f]{64}$/.test(signature)) {\n  reason = 'missing or malformed signature headers';\n} else if (Math.abs(Date.now() / 1000 - Number(timestamp)) > MAX_SKEW_SECONDS) {\n  reason = 'timestamp outside the allowed window';\n} else {\n  let rawBody = '';\n  try {\n    rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n  } catch (error) {\n    reason = 'request had no body';\n  }\n  if (!reason) {\n    const expected = crypto\n      .createHmac('sha256', secret)\n      .update(timestamp + '.loan-event.' + rawBody)\n      .digest('hex');\n    if (!crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature))) {\n      reason = 'signature mismatch';\n    }\n  }\n}\nif (reason) return [{ json: { valid: false, reason } }];\n\n// Pass on only the fields the message needs. The raw request is dropped here.\nconst event = item.json.body || {};\nconst loan = event.loan || {};\nconst recipient = event.recipient || {};\nif (!event.eventId || !event.type || !loan.id) {\n  return [{ json: { valid: false, reason: 'signed event is missing required fields' } }];\n}\nreturn [{\n  json: {\n    valid: true,\n    eventId: event.eventId,\n    type: event.type,\n    loanId: loan.id,\n    toolName: loan.toolName,\n    startDate: loan.startDate,\n    endDate: loan.endDate,\n    recipientName: recipient.name,\n    recipientEmail: recipient.email,\n    otherPartyName: event.otherPartyName,\n  },\n}];"
+      }
+    },
+    {
+      "id": "node-06",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-6",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "node-07",
+      "name": "Reject (401)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\":\"unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "node-08",
+      "name": "Report rejected request",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        960,
+        200
+      ],
+      "parameters": {
+        "errorMessage": "={{ 'Rejected loan event: ' + $('Verify signature').first().json.reason }}"
+      }
+    },
+    {
+      "id": "node-09",
+      "name": "Sign claim",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\n// Signs a call to Convex: HMAC-SHA256 over \"timestamp.path.body\".\n// The secret comes from n8n's environment, never from this workflow.\nfunction signedRequest(path, payload) {\n  const secret = $env.LENDLOOP_CALLBACK_SECRET;\n  const baseUrl = $env.LENDLOOP_CONVEX_SITE_URL;\n  if (!secret || !baseUrl) {\n    throw new Error('LENDLOOP_CALLBACK_SECRET and LENDLOOP_CONVEX_SITE_URL must be set in n8n.');\n  }\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  const signature = crypto\n    .createHmac('sha256', secret)\n    .update(timestamp + '.' + path + '.' + body)\n    .digest('hex');\n  return { url: baseUrl.replace(/\\/$/, '') + path, body, timestamp, signature };\n}\n\n// Ask Convex for the right to send this message. The key is the event id,\n// so if Convex delivers the same event twice only the first one is sent.\nconst event = $input.first().json;\nreturn [{\n  json: {\n    ...event,\n    request: signedRequest('/automation/claim', {\n      key: 'notification:' + event.eventId,\n      loanId: event.loanId,\n      kind: 'notification',\n    }),\n  },\n}];"
+      }
+    },
+    {
+      "id": "node-10",
+      "name": "Claim in Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.request.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.request.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.request.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.request.body }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "node-11",
+      "name": "Claimed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-11",
+              "leftValue": "={{ $json.claimed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "node-12",
+      "name": "Already handled (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1440,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"status\":\"duplicate\"}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "node-13",
+      "name": "Send notification (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Mock delivery: the message is built here and shows up in this node's output.\n// To send for real, replace this node with Send Email, Slack or Discord and map\n// the same three fields. Nothing else about the workflow changes.\nconst event = $('Verify signature').first().json;\nconst who = event.otherPartyName || 'A neighbor';\nconst tool = event.toolName || 'a tool';\nconst days = event.startDate + ' to ' + event.endDate;\nconst subjects = {\n  'loan.requested': who + ' asked to borrow your ' + tool,\n  'loan.approved': who + ' approved your request for the ' + tool,\n  'loan.declined': 'Your request for the ' + tool + ' was declined',\n  'loan.cancelled': who + ' cancelled their request for your ' + tool,\n  'loan.returned': 'Thanks for returning the ' + tool,\n};\nconst subject = subjects[event.type];\nif (!subject) throw new Error('Unknown event type: ' + event.type);\nreturn [{\n  json: {\n    to: event.recipientEmail,\n    subject,\n    text: 'Hi ' + (event.recipientName || 'there') + ', ' + subject.charAt(0).toLowerCase() + subject.slice(1) + ' (' + days + '). Open LendLoop to see it.',\n  },\n}];"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "node-14",
+      "name": "Sign result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\n// Signs a call to Convex: HMAC-SHA256 over \"timestamp.path.body\".\n// The secret comes from n8n's environment, never from this workflow.\nfunction signedRequest(path, payload) {\n  const secret = $env.LENDLOOP_CALLBACK_SECRET;\n  const baseUrl = $env.LENDLOOP_CONVEX_SITE_URL;\n  if (!secret || !baseUrl) {\n    throw new Error('LENDLOOP_CALLBACK_SECRET and LENDLOOP_CONVEX_SITE_URL must be set in n8n.');\n  }\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  const signature = crypto\n    .createHmac('sha256', secret)\n    .update(timestamp + '.' + path + '.' + body)\n    .digest('hex');\n  return { url: baseUrl.replace(/\\/$/, '') + path, body, timestamp, signature };\n}\n\n// Tell Convex what happened. The same key as the claim, so repeating this call changes nothing.\nconst event = $('Verify signature').first().json;\nconst outcome = $input.first().json;\nconst failed = outcome.error !== undefined;\nreturn [{\n  json: {\n    failed,\n    request: signedRequest('/automation/result', {\n      key: 'notification:' + event.eventId,\n      status: failed ? 'failed' : 'sent',\n      // The subject line is the visible record of the mock message. It has first names and the tool, no contact details.\n      detail: failed ? String(outcome.error.message || outcome.error).slice(0, 200) : outcome.subject,\n    }),\n  },\n}];"
+      }
+    },
+    {
+      "id": "node-15",
+      "name": "Report result to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.request.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.request.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.request.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.request.body }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "node-16",
+      "name": "Sent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2160,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-16",
+              "leftValue": "={{ !$('Sign result').first().json.failed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "node-17",
+      "name": "Accepted (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2400,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"status\":\"sent\"}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "node-18",
+      "name": "Failed (502)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2400,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"status\":\"failed\"}",
+        "options": {
+          "responseCode": 502
+        }
+      }
+    },
+    {
+      "id": "node-19",
+      "name": "Report failed notification",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        2640,
+        200
+      ],
+      "parameters": {
+        "errorMessage": "The notification could not be sent. Convex was told and will retry the event."
+      }
+    }
+  ],
+  "connections": {
+    "Loan event webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Sign claim",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject (401)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reject (401)": {
+      "main": [
+        [
+          {
+            "node": "Report rejected request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign claim": {
+      "main": [
+        [
+          {
+            "node": "Claim in Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim in Convex": {
+      "main": [
+        [
+          {
+            "node": "Claimed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claimed?": {
+      "main": [
+        [
+          {
+            "node": "Send notification (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Already handled (200)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send notification (mock)": {
+      "main": [
+        [
+          {
+            "node": "Sign result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sign result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign result": {
+      "main": [
+        [
+          {
+            "node": "Report result to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report result to Convex": {
+      "main": [
+        [
+          {
+            "node": "Sent?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sent?": {
+      "main": [
+        [
+          {
+            "node": "Accepted (200)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Failed (502)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Failed (502)": {
+      "main": [
+        [
+          {
+            "node": "Report failed notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "errorWorkflow": "lendloopErrors0001"
+  },
+  "staticData": null,
+  "meta": null,
+  "nodeGroups": [],
+  "pinData": null,
+  "sourceWorkflowId": null,
+  "tags": [],
+  "versionMetadata": {
+    "name": null,
+    "description": null
+  }
+}

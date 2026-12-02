@@ -42,7 +42,18 @@ cp .env.example .env.local
 2. Copy its publishable key and secret key into `.env.local`.
 3. Activate Clerk's **Convex integration** and copy the app's **Frontend API URL** (it looks like `https://verb-noun-00.clerk.accounts.dev`). The [Convex + Clerk guide](https://docs.convex.dev/auth/clerk) shows where. You need the URL in step 3.
 
-The app reads three things from the sign-in token: the first name (shown to neighbors), and the email with its verified flag (where reminders go, and how step 5 finds you). Clerk's Convex integration includes all three.
+4. Add three claims to the session token. Clerk's Convex integration only adds `aud`, so without this step every user is called "Neighbor" and has no email. In **Sessions → Customize session token**, make the claims:
+
+   ```json
+   {
+     "aud": "convex",
+     "given_name": "{{user.first_name}}",
+     "email": "{{user.primary_email_address}}",
+     "email_verified": "{{user.email_verified}}"
+   }
+   ```
+
+   These are the only personal details the app reads: the first name (shown to neighbors), and the email with its verified flag (where reminders go, and how step 5 finds you). Clerk renews the token every 60 seconds, so a user who signed in before this change gets the new claims within a minute.
 
 ### 3. Convex
 
